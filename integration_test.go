@@ -274,6 +274,77 @@ func TestIntegrationConcurrentReceive(t *testing.T) {
 	waitForPending(t, client, stream, group, 0)
 }
 
+func TestIntegrationClaimCursor(t *testing.T) {
+	client := integrationRedisClient(t)
+	stream, group, _ := integrationNames(t)
+	cleanupStream(t, client, stream)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	sender, err := NewSenderFromClient(client, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newTestEvent(t)
+	const count = 12
+	for i := range count {
+		e.SetID(fmt.Sprintf("event-%d", i))
+		if err := sender.SendWithFields(ctx, binding.ToMessage(&e), map[string]any{"opaque": []byte{0, 255}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := client.XGroupCreateMkStream(ctx, stream, group, "0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := client.XReadGroup(ctx, &redis.XReadGroupArgs{
+		Group: group, Consumer: "abandoned", Streams: []string{stream, ">"}, Count: count, Block: -1,
+	}).Result()
+	if err != nil || len(entries) != 1 || len(entries[0].Messages) != count {
+		t.Fatalf("XREADGROUP = %v, %v", entries, err)
+	}
+	want := make(map[string]bool)
+	for _, entry := range entries[0].Messages[count-2:] {
+		want[entry.ID] = true
+		if err := client.Do(ctx, "XCLAIM", stream, group, "abandoned", 0, entry.ID, "IDLE", 120000, "JUSTID").Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	consumer, err := NewConsumerFromClient(client, stream, group, "live", WithAutoClaimMinIdle(time.Minute), WithReadBlock(20*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer consumer.Close(ctx)
+	type result struct {
+		msg *Message
+		err error
+	}
+	results := make(chan result, 2)
+	for range 2 {
+		go func() {
+			msg, err := consumer.ReceiveMessage(ctx)
+			results <- result{msg, err}
+		}()
+	}
+	for range 2 {
+		got := <-results
+		if got.err != nil || !want[got.msg.Msg.ID] {
+			t.Fatalf("ReceiveMessage = %v, %v", got.msg, got.err)
+		}
+		delete(want, got.msg.Msg.ID)
+		if got.msg.Msg.Values["opaque"] != string([]byte{0, 255}) {
+			t.Fatalf("metadata = %v", got.msg.Msg.Values)
+		}
+		canceled, stop := context.WithCancel(ctx)
+		stop()
+		if err := got.msg.FinishWithContext(canceled, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled finish = %v", err)
+		}
+		if err := got.msg.FinishWithContext(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitForPending(t, client, stream, group, count-2)
+}
+
 func TestIntegrationCloseAndClientOwnership(t *testing.T) {
 	client := integrationRedisClient(t)
 	stream, group, consumer := integrationNames(t)

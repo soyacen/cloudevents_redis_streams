@@ -28,7 +28,7 @@ type fakeConsumerClient struct {
 
 	readFunc  func(context.Context, *redis.XReadGroupArgs) *redis.XStreamSliceCmd
 	readArgs  []redis.XReadGroupArgs
-	claimFunc func(context.Context, *redis.XAutoClaimArgs) *redis.XAutoClaimCmd
+	claimFunc func(context.Context, *redis.XAutoClaimArgs) *redis.XAutoClaimWithDeletedCmd
 	claimArgs []redis.XAutoClaimArgs
 
 	ackErr    error
@@ -36,6 +36,7 @@ type fakeConsumerClient struct {
 	ackStream string
 	ackGroup  string
 	ackIDs    []string
+	ackCtx    context.Context
 
 	closeErr   error
 	closeCalls int
@@ -63,7 +64,7 @@ func (f *fakeConsumerClient) XReadGroup(ctx context.Context, args *redis.XReadGr
 	return xStreamResult(nil, redis.Nil)
 }
 
-func (f *fakeConsumerClient) XAutoClaim(ctx context.Context, args *redis.XAutoClaimArgs) *redis.XAutoClaimCmd {
+func (f *fakeConsumerClient) XAutoClaimWithDeleted(ctx context.Context, args *redis.XAutoClaimArgs) *redis.XAutoClaimWithDeletedCmd {
 	copy := *args
 	f.mu.Lock()
 	f.claimArgs = append(f.claimArgs, copy)
@@ -72,14 +73,15 @@ func (f *fakeConsumerClient) XAutoClaim(ctx context.Context, args *redis.XAutoCl
 	if claimFunc != nil {
 		return claimFunc(ctx, args)
 	}
-	return xAutoClaimResult(nil, nil)
+	return xAutoClaimResult(nil, firstPendingID, nil, nil)
 }
 
-func (f *fakeConsumerClient) XAck(_ context.Context, stream, group string, ids ...string) *redis.IntCmd {
+func (f *fakeConsumerClient) XAck(ctx context.Context, stream, group string, ids ...string) *redis.IntCmd {
 	f.mu.Lock()
 	f.ackCalls++
 	f.ackStream, f.ackGroup = stream, group
 	f.ackIDs = append([]string(nil), ids...)
+	f.ackCtx = ctx
 	err := f.ackErr
 	f.mu.Unlock()
 	return redis.NewIntResult(int64(len(ids)), err)
@@ -99,9 +101,9 @@ func xStreamResult(streams []redis.XStream, err error) *redis.XStreamSliceCmd {
 	return cmd
 }
 
-func xAutoClaimResult(messages []redis.XMessage, err error) *redis.XAutoClaimCmd {
-	cmd := redis.NewXAutoClaimCmd(context.Background())
-	cmd.SetVal(messages, "0")
+func xAutoClaimResult(messages []redis.XMessage, next string, deleted []string, err error) *redis.XAutoClaimWithDeletedCmd {
+	cmd := redis.NewXAutoClaimWithDeletedCmd(context.Background())
+	cmd.SetVal(messages, next, deleted)
 	cmd.SetErr(err)
 	return cmd
 }
@@ -206,8 +208,8 @@ func TestConsumerReceiveError(t *testing.T) {
 func TestConsumerAutoClaimAndFinish(t *testing.T) {
 	ackErr := errors.New("ack failed")
 	client := &fakeConsumerClient{ackErr: ackErr}
-	client.claimFunc = func(context.Context, *redis.XAutoClaimArgs) *redis.XAutoClaimCmd {
-		return xAutoClaimResult([]redis.XMessage{{ID: "3-1"}}, nil)
+	client.claimFunc = func(context.Context, *redis.XAutoClaimArgs) *redis.XAutoClaimWithDeletedCmd {
+		return xAutoClaimResult([]redis.XMessage{{ID: "3-1"}}, firstPendingID, nil, nil)
 	}
 	client.readFunc = func(context.Context, *redis.XReadGroupArgs) *redis.XStreamSliceCmd {
 		t.Error("XREADGROUP called after a successful XAUTOCLAIM")
@@ -227,17 +229,77 @@ func TestConsumerAutoClaimAndFinish(t *testing.T) {
 		t.Fatal("NACK unexpectedly called XACK")
 	}
 	client.mu.Unlock()
-	if err := msg.Finish(nil); !errors.Is(err, ackErr) {
+	ackCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := msg.(*Message).FinishWithContext(ackCtx, nil); !errors.Is(err, ackErr) {
 		t.Fatalf("ACK Finish() error = %v", err)
 	}
 
 	client.mu.Lock()
 	defer client.mu.Unlock()
-	if client.ackCalls != 1 || client.ackStream != "events" || client.ackGroup != "workers" || len(client.ackIDs) != 1 || client.ackIDs[0] != "3-1" {
+	if client.ackCalls != 1 || client.ackCtx != ackCtx || client.ackStream != "events" || client.ackGroup != "workers" || len(client.ackIDs) != 1 || client.ackIDs[0] != "3-1" {
 		t.Errorf("XACK = calls %d, stream %q, group %q, IDs %v", client.ackCalls, client.ackStream, client.ackGroup, client.ackIDs)
 	}
-	if len(client.claimArgs) != 1 || client.claimArgs[0].MinIdle != time.Second || client.claimArgs[0].Start != "0" || client.claimArgs[0].Count != 1 {
+	if len(client.claimArgs) != 1 || client.claimArgs[0].MinIdle != time.Second || client.claimArgs[0].Start != firstPendingID || client.claimArgs[0].Count != 1 {
 		t.Errorf("XAUTOCLAIM args = %+v", client.claimArgs)
+	}
+}
+
+func TestClaimAdvancesCursorAndAlternatesNewEntries(t *testing.T) {
+	client := &fakeConsumerClient{}
+	client.claimFunc = func(_ context.Context, args *redis.XAutoClaimArgs) *redis.XAutoClaimWithDeletedCmd {
+		switch args.Start {
+		case firstPendingID:
+			return xAutoClaimResult(nil, "3-0", []string{"1-0"}, nil)
+		case "3-0":
+			return xAutoClaimResult([]redis.XMessage{{ID: "4-0"}}, firstPendingID, nil, nil)
+		default:
+			t.Fatalf("unexpected cursor %s", args.Start)
+			return nil
+		}
+	}
+	reads := 0
+	client.readFunc = func(_ context.Context, args *redis.XReadGroupArgs) *redis.XStreamSliceCmd {
+		if args.Block != -1 {
+			t.Fatalf("expected nonblocking read, got %v", args.Block)
+		}
+		reads++
+		if reads == 1 {
+			return xStreamResult(nil, redis.Nil)
+		}
+		return xStreamResult([]redis.XStream{{Messages: []redis.XMessage{{ID: "5-0"}}}}, nil)
+	}
+	var deleted []string
+	c := newFakeConsumer(t, client, WithAutoClaimMinIdle(time.Second), WithDeletedPendingHandler(func(ids []string) {
+		deleted = append(deleted, ids...)
+	}))
+	for _, expected := range []string{"4-0", "5-0"} {
+		msg, err := c.ReceiveMessage(t.Context())
+		if err != nil || msg.Msg.ID != expected {
+			t.Fatalf("ReceiveMessage = %v, %v, want %s", msg, err, expected)
+		}
+	}
+	if len(deleted) != 1 || deleted[0] != "1-0" {
+		t.Fatalf("deleted IDs = %v", deleted)
+	}
+}
+
+func TestConsumerRecreatesMissingGroup(t *testing.T) {
+	client := &fakeConsumerClient{}
+	reads := 0
+	client.readFunc = func(context.Context, *redis.XReadGroupArgs) *redis.XStreamSliceCmd {
+		reads++
+		if reads == 1 {
+			return xStreamResult(nil, fakeRedisError("NOGROUP group missing"))
+		}
+		return xStreamResult([]redis.XStream{{Messages: []redis.XMessage{{ID: "1-0"}}}}, nil)
+	}
+	c := newFakeConsumer(t, client)
+	if _, err := c.ReceiveMessage(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if client.groupCalls != 2 {
+		t.Fatalf("group creation calls = %d", client.groupCalls)
 	}
 }
 

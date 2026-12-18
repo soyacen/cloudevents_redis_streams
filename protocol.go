@@ -28,7 +28,9 @@ func NewProtocol(options *redis.Options, sendStream, receiveStream, group, consu
 	if options == nil {
 		return nil, errors.New("redis streams: redis options must not be nil")
 	}
-	client := redis.NewClient(options)
+	clientOptions := *options
+	clientOptions.ContextTimeoutEnabled = true
+	client := redis.NewClient(&clientOptions)
 	p, err := NewProtocolFromClient(client, sendStream, receiveStream, group, consumer, opts...)
 	if err != nil {
 		_ = client.Close()
@@ -66,12 +68,20 @@ func (p *Protocol) Send(ctx context.Context, in binding.Message, transformers ..
 	return p.Sender.Send(ctx, in, transformers...)
 }
 
+func (p *Protocol) SendWithFields(ctx context.Context, in binding.Message, fields map[string]any, transformers ...binding.Transformer) error {
+	return p.Sender.SendWithFields(ctx, in, fields, transformers...)
+}
+
 func (p *Protocol) OpenInbound(ctx context.Context) error {
 	return p.Consumer.OpenInbound(ctx)
 }
 
 func (p *Protocol) Receive(ctx context.Context) (binding.Message, error) {
 	return p.Consumer.Receive(ctx)
+}
+
+func (p *Protocol) ReceiveMessage(ctx context.Context) (*Message, error) {
+	return p.Consumer.ReceiveMessage(ctx)
 }
 
 // Close stops receiving and closes the shared Redis client once when owned.

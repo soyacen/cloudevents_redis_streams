@@ -52,8 +52,9 @@ func WithGroupStartID(id string) ConsumerOption {
 	}
 }
 
-// WithReadBlock sets the XREADGROUP block duration. Zero blocks indefinitely.
-// The default is five seconds.
+// WithReadBlock sets the maximum XREADGROUP block duration. Zero uses repeated
+// one-second reads so cancellation and recovery remain observable.
+// The default is one second.
 func WithReadBlock(block time.Duration) ConsumerOption {
 	return func(c *Consumer) error {
 		if block < 0 {
@@ -68,10 +69,19 @@ func WithReadBlock(block time.Duration) ConsumerOption {
 // Automatic claiming is disabled by default.
 func WithAutoClaimMinIdle(minIdle time.Duration) ConsumerOption {
 	return func(c *Consumer) error {
-		if minIdle <= 0 {
-			return errors.New("redis streams: auto-claim minimum idle time must be positive")
+		if minIdle < time.Millisecond {
+			return errors.New("redis streams: auto-claim minimum idle time must be at least one millisecond")
 		}
 		c.autoClaimMinIdle = minIdle
+		return nil
+	}
+}
+
+// WithDeletedPendingHandler observes IDs of deleted pending entries reported
+// by Redis 7 or later. Concurrent receives may invoke handler concurrently.
+func WithDeletedPendingHandler(handler func([]string)) ConsumerOption {
+	return func(c *Consumer) error {
+		c.onDeleted = handler
 		return nil
 	}
 }

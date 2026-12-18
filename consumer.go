@@ -12,12 +12,15 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const defaultReadBlock = 5 * time.Second
+const (
+	defaultReadBlock = time.Second
+	firstPendingID   = "0-0"
+)
 
 type consumerClient interface {
 	XGroupCreateMkStream(ctx context.Context, stream string, group string, start string) *redis.StatusCmd
 	XReadGroup(ctx context.Context, args *redis.XReadGroupArgs) *redis.XStreamSliceCmd
-	XAutoClaim(ctx context.Context, args *redis.XAutoClaimArgs) *redis.XAutoClaimCmd
+	XAutoClaimWithDeleted(ctx context.Context, args *redis.XAutoClaimArgs) *redis.XAutoClaimWithDeletedCmd
 	XAck(ctx context.Context, stream string, group string, ids ...string) *redis.IntCmd
 	Close() error
 }
@@ -36,6 +39,10 @@ type Consumer struct {
 
 	groupMu      sync.Mutex
 	groupCreated bool
+	claimMu      sync.Mutex
+	claimCursor  string
+	preferNew    bool
+	onDeleted    func([]string)
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -48,7 +55,9 @@ func NewConsumer(options *redis.Options, stream, group, consumer string, opts ..
 	if options == nil {
 		return nil, errors.New("redis streams: redis options must not be nil")
 	}
-	client := redis.NewClient(options)
+	clientOptions := *options
+	clientOptions.ContextTimeoutEnabled = true
+	client := redis.NewClient(&clientOptions)
 	c, err := NewConsumerFromClient(client, stream, group, consumer, opts...)
 	if err != nil {
 		_ = client.Close()
@@ -109,6 +118,16 @@ func (c *Consumer) OpenInbound(ctx context.Context) error {
 // Receive blocks until one entry is received, ctx is canceled, or the Consumer
 // is closed. It is safe to call Receive concurrently.
 func (c *Consumer) Receive(ctx context.Context) (binding.Message, error) {
+	message, err := c.ReceiveMessage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return message, nil
+}
+
+// ReceiveMessage returns the Redis entry and its CloudEvents binding together.
+// It is safe to call concurrently and honors the same lifecycle as Receive.
+func (c *Consumer) ReceiveMessage(ctx context.Context) (*Message, error) {
 	ctx, stop := c.commandContext(ctx)
 	defer stop()
 
@@ -123,23 +142,26 @@ func (c *Consumer) Receive(ctx context.Context) (binding.Message, error) {
 			return nil, err
 		}
 
+		block := c.readBlock()
 		if c.autoClaimMinIdle > 0 {
-			messages, _, err := c.client.XAutoClaim(ctx, &redis.XAutoClaimArgs{
-				Stream:   c.Stream,
-				Group:    c.Group,
-				Consumer: c.Consumer,
-				MinIdle:  c.autoClaimMinIdle,
-				Start:    "0",
-				Count:    1,
-			}).Result()
-			if err != nil && !errors.Is(err, redis.Nil) {
+			messages, deleted, scanMore, err := c.claim(ctx)
+			if len(deleted) > 0 && c.onDeleted != nil {
+				c.onDeleted(deleted)
+			}
+			if err != nil {
 				if ctx.Err() != nil {
 					return nil, io.EOF
+				}
+				if c.missingGroup(err) {
+					continue
 				}
 				return nil, err
 			}
 			if len(messages) > 0 {
 				return newMessage(messages[0], c.client, c.Stream, c.Group), nil
+			}
+			if scanMore {
+				block = -1
 			}
 		}
 
@@ -148,7 +170,7 @@ func (c *Consumer) Receive(ctx context.Context) (binding.Message, error) {
 			Consumer: c.Consumer,
 			Streams:  []string{c.Stream, ">"},
 			Count:    1,
-			Block:    c.block,
+			Block:    block,
 		}).Result()
 		if errors.Is(err, redis.Nil) {
 			continue
@@ -156,6 +178,9 @@ func (c *Consumer) Receive(ctx context.Context) (binding.Message, error) {
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, io.EOF
+			}
+			if c.missingGroup(err) {
+				continue
 			}
 			return nil, err
 		}
@@ -165,6 +190,62 @@ func (c *Consumer) Receive(ctx context.Context) (binding.Message, error) {
 			}
 		}
 	}
+}
+
+// claim serializes cursor advancement across concurrent receivers. After a
+// successful claim, give new entries a nonblocking read before claiming again.
+func (c *Consumer) claim(ctx context.Context) ([]redis.XMessage, []string, bool, error) {
+	c.claimMu.Lock()
+	defer c.claimMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, false, err
+	}
+	if c.preferNew {
+		c.preferNew = false
+		return nil, nil, true, nil
+	}
+	if c.claimCursor == "" {
+		c.claimCursor = firstPendingID
+	}
+	messages, next, deleted, err := c.client.XAutoClaimWithDeleted(ctx, &redis.XAutoClaimArgs{
+		Stream: c.Stream, Group: c.Group, Consumer: c.Consumer,
+		MinIdle: c.autoClaimMinIdle, Start: c.claimCursor, Count: 1,
+	}).Result()
+	if errors.Is(err, redis.Nil) {
+		c.claimCursor = firstPendingID
+		return nil, nil, false, nil
+	}
+	if err != nil {
+		return nil, nil, false, err
+	}
+	c.claimCursor = next
+	c.preferNew = len(messages) > 0
+	return messages, deleted, next != firstPendingID, nil
+}
+
+func (c *Consumer) readBlock() time.Duration {
+	block := c.block
+	if block == 0 {
+		block = defaultReadBlock
+	}
+	if c.autoClaimMinIdle > 0 {
+		block = min(block, c.autoClaimMinIdle)
+	}
+	return max(block, time.Millisecond)
+}
+
+func (c *Consumer) missingGroup(err error) bool {
+	if !redis.HasErrorPrefix(err, "NOGROUP") {
+		return false
+	}
+	c.groupMu.Lock()
+	c.groupCreated = false
+	c.groupMu.Unlock()
+	c.claimMu.Lock()
+	c.claimCursor = firstPendingID
+	c.preferNew = false
+	c.claimMu.Unlock()
+	return true
 }
 
 func (c *Consumer) ensureGroup(ctx context.Context) error {

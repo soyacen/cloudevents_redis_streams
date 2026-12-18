@@ -168,10 +168,19 @@ func (m *Message) GetExtension(name string) interface{} {
 // Finish acknowledges successfully handled entries. Failed entries remain in
 // the consumer group's pending entries list for later recovery.
 func (m *Message) Finish(err error) error {
+	return m.FinishWithContext(context.Background(), err)
+}
+
+// FinishWithContext settles the entry with the supplied command context.
+// A non-ACK result leaves the entry pending.
+func (m *Message) FinishWithContext(ctx context.Context, err error) error {
 	if m.client == nil || !ceprotocol.IsACK(err) {
 		return nil
 	}
-	return m.client.XAck(context.Background(), m.Stream, m.Group, m.Msg.ID).Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return m.client.XAck(ctx, m.Stream, m.Group, m.Msg.ID).Err()
 }
 
 func redisFieldString(values map[string]interface{}, name string) (string, error) {

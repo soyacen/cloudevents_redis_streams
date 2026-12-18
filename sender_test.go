@@ -1,6 +1,7 @@
 package redis_streams
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -9,6 +10,29 @@ import (
 	"github.com/cloudevents/sdk-go/v2/binding/spec"
 	"github.com/redis/go-redis/v9"
 )
+
+func TestSenderSendWithFields(t *testing.T) {
+	client := &fakeSenderClient{}
+	sender := &Sender{Stream: "events", client: client}
+	e := newTestEvent(t)
+	fields := map[string]any{"label": "custom", "opaque": []byte{0, 255}}
+	for _, force := range []func(context.Context) context.Context{binding.WithForceStructured, binding.WithForceBinary} {
+		if err := sender.SendWithFields(force(t.Context()), binding.ToMessage(&e), fields); err != nil {
+			t.Fatal(err)
+		}
+		values := client.args.Values.(map[string]any)
+		if values["label"] != "custom" || !bytes.Equal(values["opaque"].([]byte), []byte{0, 255}) || len(fields) != 2 {
+			t.Fatalf("XADD Values = %v, fields = %v", values, fields)
+		}
+	}
+	for _, field := range []string{"content-type", "DATA", "CE_id", "ce_custom"} {
+		client.args = nil
+		in := &finishMessage{Message: binding.ToMessage(&e)}
+		if err := sender.SendWithFields(t.Context(), in, map[string]any{field: "collision"}); err == nil || client.args != nil || !in.finished || in.finishInput == nil {
+			t.Fatalf("reserved field %q accepted: %v", field, err)
+		}
+	}
+}
 
 type fakeSenderClient struct {
 	args       *redis.XAddArgs

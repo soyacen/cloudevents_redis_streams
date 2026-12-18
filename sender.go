@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/cloudevents/sdk-go/v2/binding"
@@ -32,7 +33,9 @@ func NewSender(options *redis.Options, stream string, opts ...SenderOption) (*Se
 	if options == nil {
 		return nil, errors.New("redis streams: redis options must not be nil")
 	}
-	client := redis.NewClient(options)
+	clientOptions := *options
+	clientOptions.ContextTimeoutEnabled = true
+	client := redis.NewClient(&clientOptions)
 	sender, err := NewSenderFromClient(client, stream, opts...)
 	if err != nil {
 		_ = client.Close()
@@ -62,7 +65,13 @@ func NewSenderFromClient(client redis.UniversalClient, stream string, opts ...Se
 	return s, nil
 }
 
-func (s *Sender) Send(ctx context.Context, in binding.Message, transformers ...binding.Transformer) (err error) {
+func (s *Sender) Send(ctx context.Context, in binding.Message, transformers ...binding.Transformer) error {
+	return s.SendWithFields(ctx, in, nil, transformers...)
+}
+
+// SendWithFields appends application-provided Redis fields to the encoded CloudEvent.
+// The CloudEvents binding reserves content-type, data, and the ce_ namespace.
+func (s *Sender) SendWithFields(ctx context.Context, in binding.Message, fields map[string]any, transformers ...binding.Transformer) (err error) {
 	if in == nil {
 		return errors.New("redis streams: input message must not be nil")
 	}
@@ -83,7 +92,19 @@ func (s *Sender) Send(ctx context.Context, in binding.Message, transformers ...b
 	if err = WriteXAddMessage(ctx, in, &args, transformers...); err != nil {
 		return err
 	}
-	return s.client.XAdd(ctx, &args).Err()
+	values := args.Values.(map[string]any)
+	for name, value := range fields {
+		lower := strings.ToLower(name)
+		if lower == contentTypeField || lower == dataField || strings.HasPrefix(lower, prefix) {
+			return fmt.Errorf("redis streams: field %q is reserved by the CloudEvents binding", name)
+		}
+		values[name] = value
+	}
+	id, err := s.client.XAdd(ctx, &args).Result()
+	if err == nil && id == "" {
+		return errors.New("redis streams: XADD returned no entry ID")
+	}
+	return err
 }
 
 // Close closes the Redis client only when this Sender created it.
